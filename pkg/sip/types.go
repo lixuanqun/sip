@@ -68,9 +68,10 @@ func SIPTransportFrom(t Transport) livekit.SIPTransport {
 type Transport string
 
 const (
-	TransportUDP = Transport("udp")
-	TransportTCP = Transport("tcp")
-	TransportTLS = Transport("tls")
+	TransportUnknown = Transport("unknown")
+	TransportUDP     = Transport("udp")
+	TransportTCP     = Transport("tcp")
+	TransportTLS     = Transport("tls")
 )
 
 type URI struct {
@@ -290,6 +291,9 @@ func AttrsToHeaders(attrs, attrToHdr, headers map[string]string) map[string]stri
 	for attr, hdr := range attrToHdr {
 		val, ok := attrs[attr]
 		if !ok {
+			continue
+		}
+		if err := livekit.ValidateHeaderValue(hdr, val); err != nil {
 			continue
 		}
 		headers[hdr] = val
