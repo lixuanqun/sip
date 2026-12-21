@@ -15,6 +15,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/psrpc"
 	"github.com/livekit/sipgo/sip"
+	"github.com/livekit/sipgo/transaction"
 
 	"github.com/livekit/sip/pkg/stats"
 )
@@ -68,7 +69,7 @@ func (e SDPError) ClassifyInvite() inviteFailure {
 	res := inviteFailure{
 		EndCall: EndCall{
 			Status: callRejected,
-			Reason: livekit.DisconnectReason_MEDIA_FAILURE,
+			Reason: livekit.DisconnectReason_USER_REJECTED,
 			Report: e.Err,
 		},
 		returnErr: e,
@@ -82,6 +83,33 @@ func (e SDPError) ClassifyInvite() inviteFailure {
 		res.Term = stats.ClientError("sdp-error")
 	}
 	return res
+}
+
+// insecureSignalingError is an answered outbound call that required secure
+// signaling, but whose 200 OK didn't arrive over secure connection.
+type insecureSignalingError struct {
+	Err error
+}
+
+var _ inviteClassifier = insecureSignalingError{}
+
+func (e insecureSignalingError) Error() string { return e.Err.Error() }
+func (e insecureSignalingError) Unwrap() error { return e.Err }
+
+func (e insecureSignalingError) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Err.Error())
+}
+
+func (e insecureSignalingError) ClassifyInvite() inviteFailure {
+	return inviteFailure{
+		EndCall: EndCall{
+			Status: callRejected,
+			Term:   stats.ClientError("insecure-signaling"),
+			Reason: livekit.DisconnectReason_SIP_TRUNK_FAILURE,
+			Report: e.Err,
+		},
+		returnErr: e,
+	}
 }
 
 // transactionTimeoutError is an INVITE transaction that terminated without a
@@ -129,9 +157,9 @@ var twilioPermanentBlockCodes = map[int]struct{}{
 // carrierBlockedError is an outbound INVITE that a carrier permanently rejected
 // (e.g. Twilio X-Twilio-Error 32203). It self-classifies so the failure reads
 // distinctly from a normal decline, and unwraps to the underlying SIPStatus so
-// the SIP code/text is still recorded on the call (CallStatusCode). Note it does
-// not overwrite SIPStatus.Status — the SIP reason phrase is preserved; the
-// provider block detail surfaces via the reported error and the SLI term.
+// the SIP code/text is still recorded on the call (CallStatusCode). SIPStatus.Status
+// carries the X-Twilio-Error text (see sipStatusFromResponse); the block is also
+// surfaced via the reported error and the SLI term.
 type carrierBlockedError struct {
 	status       *livekit.SIPStatus
 	provider     string // e.g. "twilio"
@@ -165,6 +193,34 @@ func (e carrierBlockedError) ClassifyInvite() inviteFailure {
 	}
 }
 
+// sipStatusFromResponse builds the SIPStatus for a non-2xx final INVITE
+// response. The reason phrase is often generic ("Forbidden", "Decline"), so the
+// X-Twilio-Error header replaces it when present (e.g. Twilio 32202 bad trunk
+// credentials on a 403). The 5xx CPS/concurrency matching in
+// classifyInviteError reads it from Status.
+func sipStatusFromResponse(resp *sip.Response) *livekit.SIPStatus {
+	st := &livekit.SIPStatus{
+		Code:   livekit.SIPStatusCode(resp.StatusCode),
+		Status: resp.Reason,
+	}
+	if h := resp.GetHeader("X-Twilio-Error"); h != nil {
+		st.Status = h.Value()
+	}
+	return st
+}
+
+// authError wraps an auth sentinel with the last 401/407 response's detail
+// (see sipStatusFromResponse). The sentinel stays in
+// the chain so classifyInviteError still buckets it as "auth-failed"; no
+// SIPStatus is wrapped, which would re-bucket it by status code instead.
+func authError(sentinel error, resp *sip.Response) error {
+	if resp == nil {
+		return psrpc.NewError(psrpc.FailedPrecondition, sentinel)
+	}
+	st := sipStatusFromResponse(resp)
+	return psrpc.NewError(psrpc.FailedPrecondition, fmt.Errorf("%w (last response %d: %s)", sentinel, int(st.Code), st.Status))
+}
+
 // carrierBlockFromResponse returns a carrierBlockedError if resp carries a
 // provider error code known to be a permanent carrier block, else nil. st is
 // the SIPStatus already built for resp and is retained on the returned error.
@@ -195,6 +251,35 @@ func parseLeadingProviderCode(v string) int {
 	return n
 }
 
+// destinationError is a network error with its text replaced, because that
+// text names the address we dialed or our DNS resolver.
+type destinationError struct {
+	msg string
+	err error
+}
+
+func (e destinationError) Error() string { return e.msg }
+func (e destinationError) Unwrap() error { return e.err }
+
+// maskDestinationError replaces the text of a network or transport error, and
+// returns any other error unchanged.
+func maskDestinationError(err error) error {
+	var msg string
+	// A DNS or address error is usually wrapped in an *net.OpError.
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		msg = "cannot resolve the SIP destination"
+	} else if _, ok := errors.AsType[*net.AddrError](err); ok {
+		msg = "invalid SIP destination address"
+	} else if _, ok := errors.AsType[*net.OpError](err); ok {
+		msg = "cannot connect to the SIP destination"
+	} else if errors.Is(err, transaction.ErrTransport) {
+		msg = "cannot send to the SIP destination"
+	} else {
+		return err
+	}
+	return destinationError{msg: msg, err: err}
+}
+
 // classifyInviteError buckets an outbound INVITE error. Self-classifying
 // errors describe themselves; the residual switch covers external types we
 // can't extend (SIPStatus, net.*, context.*) and falls back to
@@ -203,6 +288,8 @@ func classifyInviteError(err error) inviteFailure {
 	if ic, ok := errors.AsType[inviteClassifier](err); ok {
 		return ic.ClassifyInvite()
 	}
+	// Both the API caller and the call info get err, so hide the addresses.
+	err = maskDestinationError(err)
 
 	res := inviteFailure{
 		EndCall: EndCall{

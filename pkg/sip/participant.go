@@ -72,6 +72,10 @@ func disconnectReasonFromRoomClose(reason livekit.DisconnectReason) livekit.Disc
 	return reason
 }
 
+// roomClosedGrace bounds the wait for the room close event after a failed track
+// publish. The publish can fail just before the room reports that it closed.
+const roomClosedGrace = time.Second
+
 const (
 	// maxCallDuration sets a global max call duration.
 	maxCallDuration = 24 * time.Hour
@@ -98,6 +102,7 @@ var headerToLog = map[string]string{
 var headerToAttr = map[string]string{
 	"X-Twilio-AccountSid":            livekit.AttrSIPPrefix + "twilio.accountSid",
 	"X-Twilio-CallSid":               livekit.AttrSIPPrefix + "twilio.callSid",
+	"X-Twilio-CallToken":             livekit.AttrSIPPrefix + "twilio.callToken",
 	"X-call_leg_id":                  livekit.AttrSIPPrefix + "telnyx.callLegID",
 	"X-call_session_id":              livekit.AttrSIPPrefix + "telnyx.callSessionID",
 	"X-Amzn-ConnectContactId":        livekit.AttrSIPPrefix + "amazon.contactId",
@@ -124,20 +129,6 @@ func (v CallStatus) Attribute() string {
 		return "active"
 	case CallHangup, callHangupMedia, CallCancelled:
 		return "hangup"
-	}
-}
-
-func (v CallStatus) DisconnectReason() livekit.DisconnectReason {
-	switch v {
-	default:
-		return livekit.DisconnectReason_UNKNOWN_REASON
-	case CallHangup, callHangupMedia, CallCancelled:
-		// It's the default that LK sets, but map it here explicitly to show the assumption.
-		return livekit.DisconnectReason_CLIENT_INITIATED
-	case callUnavailable:
-		return livekit.DisconnectReason_USER_UNAVAILABLE
-	case callRejected:
-		return livekit.DisconnectReason_USER_REJECTED
 	}
 }
 
