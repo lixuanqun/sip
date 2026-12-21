@@ -92,25 +92,31 @@ func NewClient(id string, conf ClientConfig) (*Client, error) {
 		conf.Number = "1000"
 	}
 	if conf.Codec == "" {
-		conf.Codec = g711.ULawSDPNameAndRate
+		conf.Codec = g711.ULawSDPNameOnly
 	}
-	codec := lksdp.CodecByName(conf.Codec).(msdk.AudioCodec)
+	codecConfig := msdk.CodecConfig{SampleRate: 8000}
+	codecInfo, create, ok := lksdp.CodecByNameWith(nil, conf.Codec).Supports(codecConfig)
+	if !ok {
+		return nil, fmt.Errorf("unsupported codec: %q (%+v)", conf.Codec, codecConfig)
+	}
+	codec := create().(msdk.AudioCodec)
+
 	cli := &Client{
 		id:         id,
 		conf:       conf,
 		ack:        make(chan struct{}, 1),
 		log:        conf.Log,
 		audioCodec: codec,
-		audioType:  codec.Info().RTPDefType,
+		audioType:  codecInfo.RTPDefType,
 	}
-	if !codec.Info().RTPIsStatic {
+	if !codecInfo.RTPIsStatic {
 		cli.audioType = 102
 	}
 	cli.mediaConn = rtpconn.NewConn(&rtpconn.ConnConfig{TimeoutCallback: conf.OnMediaTimeout})
 	cli.mediaConn.EnableTimeout(false) // enabled later
-	cli.media = rtp.NewSeqWriter(cli.mediaConn)
+	cli.media = rtp.NewSeqWriter(cli.mediaConn, codec.Info().RTPClockRate)
 	cli.mediaAudio = cli.media.NewStream(cli.audioType, codec.Info().RTPClockRate)
-	cli.mediaDTMF = cli.media.NewStream(101, dtmf.SampleRate)
+	cli.mediaDTMF = cli.media.NewManualStream(101)
 	cli.audioOut, err = mixer.NewMixer(rtp.EncodePCM(cli.mediaAudio, cli.audioCodec), rtp.DefFrameDur, 1, mixer.WithOutputChannel())
 	if err != nil {
 		cli.Close()
@@ -357,14 +363,15 @@ func (c *Client) Dial(ip string, host string, number string, headers map[string]
 	if err = c.sipClient.WriteRequest(sip.NewAckRequest(req, resp, nil)); err != nil {
 		return err
 	}
-	ip, port, err := parseSDPAnswer(resp.Body())
+	var answer sdp.SessionDescription
+	if err = answer.Unmarshal(resp.Body()); err != nil {
+		return err
+	}
+	dst, err := lksdp.GetAudioDest(&answer, lksdp.GetAudio(&answer))
 	if err != nil {
 		return err
 	}
-	dstAddr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", ip, port))
-	if err != nil {
-		return err
-	}
+	dstAddr := net.UDPAddrFromAddrPort(dst)
 	c.inviteReq = req
 	c.inviteResp = resp
 
@@ -442,7 +449,8 @@ func (c *Client) SendDTMF(digits string) error {
 	c.log.Debug("sending dtmf", "str", digits)
 	w := c.audioOut.NewInput()
 	defer w.Close()
-	return dtmf.Write(context.Background(), w, c.mediaDTMF, c.mediaAudio.GetCurrentTimestamp(), digits)
+	sampleRate := c.audioCodec.Info().RTPClockRate
+	return dtmf.Write(context.Background(), w, c.mediaDTMF, sampleRate, digits)
 }
 
 func (c *Client) SendNotify(eventReq *sip.Request, notifyStatus string) error {
@@ -571,8 +579,8 @@ func (c *Client) createOffer() ([]byte, error) {
 					Formats: []string{strconv.Itoa(int(c.audioType)) + " 101"},
 				},
 				Attributes: []sdp.Attribute{
-					{Key: "rtpmap", Value: fmt.Sprintf("%d %s", c.audioType, c.audioCodec.Info().SDPName)},
-					{Key: "rtpmap", Value: "101 " + dtmf.SDPNameAndRate},
+					{Key: "rtpmap", Value: fmt.Sprintf("%d %s", c.audioType, c.audioCodec.Info().SDPName())},
+					{Key: "rtpmap", Value: fmt.Sprintf("101 %s/%d", dtmf.SDPNameOnly, c.audioCodec.Info().RTPClockRate)},
 				},
 			},
 		},
@@ -610,25 +618,13 @@ func (c *Client) SendAudio(path string) error {
 		}
 	}
 
-	i := 0
 	w := c.audioOut.NewInput()
 	defer w.Close()
-
-	for range time.NewTicker(rtp.DefFrameDur).C {
-		if i >= len(audioFrames) {
-			break
-		}
-		if err = w.WriteSample(audioFrames[i]); err != nil {
-			return err
-		}
-		i++
-	}
-	return nil
+	return msdk.PlayAudio[msdk.PCM16Sample](context.Background(), w, rtp.DefFrameDur, audioFrames)
 }
 
 func (c *Client) SendSilence(ctx context.Context) error {
-	const framesPerSec = int(time.Second / rtp.DefFrameDur)
-	buf := make(msdk.PCM16Sample, c.audioCodec.Info().SampleRate/framesPerSec)
+	buf := make(msdk.PCM16Sample, c.audioCodec.Info().SampleRate/rtp.DefFramesPerSec)
 	wr := c.audioOut.NewInput()
 	defer wr.Close()
 
@@ -655,8 +651,7 @@ const (
 // SendSignal generate an audio signal with a given value. It repeats the signal n times, each frame containing one signal.
 // If n <= 0, it will send the signal until the context is cancelled.
 func (c *Client) SendSignal(ctx context.Context, n int, val int) error {
-	const framesPerSec = int(time.Second / rtp.DefFrameDur)
-	signal := make(msdk.PCM16Sample, c.audioCodec.Info().SampleRate/framesPerSec)
+	signal := make(msdk.PCM16Sample, c.audioCodec.Info().SampleRate/rtp.DefFramesPerSec)
 	audiotest.GenSignal(signal, []audiotest.Wave{{Ind: val, Amp: signalAmp}})
 	wr := c.audioOut.NewInput()
 	defer wr.Close()
@@ -691,8 +686,7 @@ func (c *Client) WaitSignals(ctx context.Context, vals []int, w io.WriteCloser) 
 		ws = webmm.NewPCM16Writer(w, sampleRate, 1, rtp.DefFrameDur)
 		defer ws.Close()
 	}
-	const framesPerSec = int(time.Second / rtp.DefFrameDur)
-	decoded := make(msdk.PCM16Sample, sampleRate/framesPerSec)
+	decoded := make(msdk.PCM16Sample, sampleRate/rtp.DefFramesPerSec)
 	dec := rtp.DecodePCM(msdk.NewPCM16BufferWriter(&decoded, sampleRate), c.audioCodec, c.audioType)
 	lastLog := time.Now()
 
@@ -793,13 +787,4 @@ func getResponse(tx sip.ClientTransaction) (*sip.Response, error) {
 			}
 		}
 	}
-}
-
-func parseSDPAnswer(in []byte) (string, int, error) {
-	offer := sdp.SessionDescription{}
-	if err := offer.Unmarshal(in); err != nil {
-		return "", 0, err
-	}
-
-	return offer.ConnectionInformation.Address.Address, offer.MediaDescriptions[0].MediaName.Port.Value, nil
 }

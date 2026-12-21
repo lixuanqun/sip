@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	msdk "github.com/livekit/media-sdk"
+	"github.com/livekit/media-sdk/opus"
 	"github.com/livekit/media-sdk/rtp"
 	webmm "github.com/livekit/media-sdk/webm"
 	"github.com/livekit/protocol/livekit"
@@ -37,7 +38,6 @@ import (
 
 	"github.com/livekit/media-sdk/mixer"
 	"github.com/livekit/sip/pkg/audiotest"
-	"github.com/livekit/sip/pkg/media/opus"
 )
 
 const (
@@ -114,6 +114,7 @@ func (lk *LiveKit) CreateSIPParticipantSync(t TB, req *livekit.CreateSIPParticip
 }
 
 func (lk *LiveKit) Connect(t TB, room, identity string, cb *lksdk.RoomCallback) *lksdk.Room {
+	lksdk.SetLogger(logger.NewTestLogger(t))
 	r := lksdk.NewRoom(cb)
 	// faster connection timeout since they should be in the same DC
 	err := r.Join(lk.WsUrl, lksdk.ConnectInfo{
@@ -201,7 +202,7 @@ func (lk *LiveKit) ConnectParticipant(t TB, room, identity string, cb *RoomParti
 		inp := p.mixIn.NewInput()
 		defer inp.Close()
 
-		codec, err := opus.Decode(inp, channels, logger.GetLogger())
+		codec, err := opus.Decode(inp, channels, logger.NewTestLogger(t))
 		if err != nil {
 			return
 		}
@@ -293,12 +294,12 @@ func (p *Participant) newAudioTrack() (msdk.Writer[msdk.PCM16Sample], error) {
 	}); err != nil {
 		return nil, err
 	}
-	ow := msdk.FromSampleWriter[opus.Sample](track, RoomSampleRate, rtp.DefFrameDur)
-	pw, err := opus.Encode(ow, channels, logger.GetLogger())
+	ow := msdk.FromSampleWriter[opus.Sample](track, RoomSampleRate, rtp.DefFrameDur, msdk.WithSampleCopy(false))
+	pw, err := opus.Encode(ow, channels, logger.NewTestLogger(p.t))
 	if err != nil {
 		return nil, err
 	}
-	return pw, nil
+	return msdk.FullFrames(pw, RoomSampleRate/rtp.DefFramesPerSec*channels), nil
 }
 
 const (
@@ -311,8 +312,7 @@ func (p *Participant) SendSignal(ctx context.Context, n int, val int) error {
 	// Code below assumes a round number of RTP frames fit into 1 sec.
 	var _ = [1]struct{}{}[time.Second%rtp.DefFrameDur]
 
-	const framesPerSec = int(time.Second / rtp.DefFrameDur)
-	signal := make(msdk.PCM16Sample, RoomSampleRate/framesPerSec)
+	signal := make(msdk.PCM16Sample, RoomSampleRate/rtp.DefFramesPerSec)
 	audiotest.GenSignal(signal, []audiotest.Wave{{Ind: val, Amp: signalAmp}})
 	sid, id := p.Room.LocalParticipant.SID(), p.Room.LocalParticipant.Identity()
 	p.t.Log("sending signal", "sid", sid, "id", id, "len", len(signal), "n", n, "sig", val)
@@ -348,8 +348,7 @@ func (p *Participant) WaitSignals(ctx context.Context, vals []int, w io.WriteClo
 	// Code below assumes a round number of RTP frames fit into 1 sec.
 	var _ = [1]struct{}{}[time.Second%rtp.DefFrameDur]
 
-	const framesPerSec = int(time.Second / rtp.DefFrameDur)
-	buf := make(msdk.PCM16Sample, RoomSampleRate/framesPerSec)
+	buf := make(msdk.PCM16Sample, RoomSampleRate/rtp.DefFramesPerSec)
 	sid, id := p.Room.LocalParticipant.SID(), p.Room.LocalParticipant.Identity()
 	for {
 		n, err := p.AudioIn.ReadSample(buf)
@@ -473,7 +472,18 @@ func (lk *LiveKit) ExpectParticipants(t TB, ctx context.Context, room string, pa
 	defer ticker.Stop()
 wait:
 	for {
-		list := lk.RoomParticipants(t, room)
+		// The room may not exist yet, so retry errors until the context ends.
+		resp, err := lk.Rooms.ListParticipants(context.Background(), &livekit.ListParticipantsRequest{Room: room})
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				require.NoError(t, err, "cannot list participants in room %q", room)
+				return nil
+			case <-ticker.C:
+				continue wait
+			}
+		}
+		list := resp.Participants
 		if len(list) != len(participants) {
 			select {
 			case <-ctx.Done():
@@ -535,11 +545,15 @@ func (lk *LiveKit) waitRooms(t TB, ctx context.Context, none bool, filter func(r
 }
 
 func (lk *LiveKit) ExpectRoomWithParticipants(t TB, ctx context.Context, room string, participants []ParticipantInfo) []*livekit.ParticipantInfo {
+	if len(participants) != 0 {
+		// ListRooms can take seconds to show a new room in LiveKit Cloud, so query the room directly.
+		return lk.ExpectParticipants(t, ctx, room, participants)
+	}
 	filter := func(r *livekit.Room) bool {
 		return r.Name == room
 	}
-	rooms := lk.waitRooms(t, ctx, len(participants) == 0, filter)
-	if len(participants) == 0 && len(rooms) == 0 {
+	rooms := lk.waitRooms(t, ctx, true, filter)
+	if len(rooms) == 0 {
 		return nil
 	}
 	require.Len(t, rooms, 1)
