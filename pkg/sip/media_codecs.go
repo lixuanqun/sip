@@ -17,7 +17,8 @@ package sip
 // Register supported audio codecs
 import (
 	"errors"
-	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	_ "github.com/livekit/media-sdk/all"
@@ -35,11 +36,11 @@ var defaultCodecs = msdk.NewCodecSet()
 
 func init() {
 	defaultCodecs.SetEnabledMap(map[string]bool{
-		g711.ALawSDPNameAndRate: true,
-		g711.ULawSDPNameAndRate: true,
-		g722.SDPNameAndRate:     true,
-		amrwb.SDPNameAndRate:    false, // optional
-		dtmf.SDPNameAndRate:     true,
+		dtmf.SDPNameOnly:     true,
+		g711.ALawSDPNameOnly: true,
+		g711.ULawSDPNameOnly: true,
+		g722.SDPNameOnly:     true,
+		amrwb.SDPNameOnly:    false, // optional
 	})
 }
 
@@ -47,12 +48,36 @@ func DefaultCodecs() *msdk.CodecSet {
 	return defaultCodecs
 }
 
-func newMediaConfig(m *livekit.SIPMediaConfig, defaultTimeout time.Duration) (*sipMediaConfig, error) {
+// Metric label used for advertised codecs that are not part of the internal
+// codec set, since their name is dropped during SDP parsing and to keep the
+// label bounded
+const codecOther = "other"
+
+func peerCodecNames(d sdp.MediaDesc) []string {
+	names := make([]string, 0, len(d.Audio)+len(d.Data)+len(d.Unknown))
+	add := func(list []sdp.CodecInfo) {
+		for _, c := range list {
+			name := c.Info.SDPFullName()
+			if c.Info.Name == "" {
+				name = "other"
+			}
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	add(d.Audio)
+	add(d.Data)
+	add(d.Unknown)
+	return names
+}
+
+func newMediaConfig(m *livekit.SIPMediaConfig, defaultTimeout time.Duration, featureFlags map[string]string) (*sipMediaConfig, error) {
 	enc, err := sdpEncryption(m.Encryption)
 	if err != nil {
 		return nil, err
 	}
-	s, err := codecSet(m)
+	s, err := codecSet(m, featureFlagEnabled(featureFlags, enableAmrWbFeatureFlag))
 	if err != nil {
 		return nil, err
 	}
@@ -62,19 +87,21 @@ func newMediaConfig(m *livekit.SIPMediaConfig, defaultTimeout time.Duration) (*s
 		mediaTimeout = m.MediaTimeout.AsDuration()
 	}
 	return &sipMediaConfig{
-		Encryption:   enc,
-		Codecs:       s,
-		MediaTimeout: mediaTimeout,
+		Encryption:          enc,
+		Codecs:              s,
+		MediaTimeout:        mediaTimeout,
+		DropAudioDuringDTMF: m.DropAudioDuringDtmf,
 	}, nil
 }
 
 type sipMediaConfig struct {
-	Encryption   sdp.Encryption
-	Codecs       *msdk.CodecSet
-	MediaTimeout time.Duration
+	Encryption          sdp.Encryption
+	Codecs              *msdk.CodecSet
+	MediaTimeout        time.Duration
+	DropAudioDuringDTMF bool
 }
 
-func codecSet(m *livekit.SIPMediaConfig) (*msdk.CodecSet, error) {
+func codecSet(m *livekit.SIPMediaConfig, allowAmrWb bool) (*msdk.CodecSet, error) {
 	var s *msdk.CodecSet
 	if m.OnlyListedCodecs {
 		if len(m.Codecs) == 0 {
@@ -90,22 +117,22 @@ func codecSet(m *livekit.SIPMediaConfig) (*msdk.CodecSet, error) {
 			return nil, errors.New("no codec name specified")
 		}
 		rate := codec.Rate
-		if rate == 0 {
-			// Set default rate
-			switch name {
-			case g711.ALawSDPNameOnly, g711.ULawSDPNameOnly:
-				rate = 8000
-			case g722.SDPNameOnly:
-				rate = 8000 // actually 16000, it's a know bug in the spec
-			case amrwb.SDPNameOnly:
-				rate = 16000
-			default:
-				return nil, fmt.Errorf("sample rate not specified for codec: %q", name)
-			}
+		if strings.EqualFold(amrwb.SDPNameOnly, strings.Split(name, "/")[0]) && !allowAmrWb {
+			continue
 		}
-		name = fmt.Sprintf("%s/%d", name, rate)
 		s.SetEnabled(name, true)
+		_ = rate // TODO: we only support fixed rate codecs so far; add whitelist for codec configs later
 	}
-	s.SetEnabled(dtmf.SDPNameAndRate, true)
+	audio := false
+	for _, codec := range s.ListEnabled() {
+		if codec != nil && codec.Info().Kind == msdk.Audio {
+			audio = true
+			break
+		}
+	}
+	if !audio {
+		return nil, errors.New("no available audio codecs")
+	}
+	s.SetEnabled(dtmf.SDPNameOnly, true)
 	return s, nil
 }
