@@ -245,7 +245,7 @@ func TestOutboundRoomIDBeforeInvite(t *testing.T) {
 	}
 	h.manager.cmu.RUnlock()
 	require.NotNil(t, call)
-	go func() { _ = call.EndCall(context.Background(), nil) }()
+	go func() { _ = call.EndCall(context.Background(), EndCallOptions{}) }()
 	answerBYE(t, h, time.Second, req.SipCallId)
 }
 
@@ -268,7 +268,7 @@ func TestOutboundCallReportsFullDuration(t *testing.T) {
 	}
 	h.manager.cmu.RUnlock()
 	require.NotNil(t, call)
-	go func() { _ = call.EndCall(context.Background(), nil) }()
+	go func() { _ = call.EndCall(context.Background(), EndCallOptions{}) }()
 	answerBYE(t, h, time.Second, req.SipCallId)
 
 	require.Eventually(t, func() bool {

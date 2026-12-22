@@ -340,7 +340,7 @@ func TestInboundCallEndsWithoutBye(t *testing.T) {
 	t.Cleanup(func() { call.UnregisterRequestChannel(string(sip.BYE)) })
 	require.Eventually(t, ic.started.IsBroken, 5*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, ic.EndCall(t.Context(), nil))
+	require.NoError(t, ic.EndCall(t.Context(), EndCallOptions{}))
 	require.Eventually(t, func() bool { return states.asked.Load() != nil }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, livekit.DisconnectReason_CLIENT_INITIATED, states.asked.Load().DisconnectReason)
 	select {

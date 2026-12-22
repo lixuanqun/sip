@@ -187,7 +187,7 @@ func TestInboundSignalingEventsLiveKitHangsUp(t *testing.T) {
 	byes := call.RegisterRequestChannel(string(sip.BYE))
 	t.Cleanup(func() { call.UnregisterRequestChannel(string(sip.BYE)) })
 	require.Eventually(t, ic.started.IsBroken, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, ic.EndCall(t.Context(), nil))
+	require.NoError(t, ic.EndCall(t.Context(), EndCallOptions{}))
 	select {
 	case msg := <-byes:
 		require.NoError(t, msg.tx.Respond(sip.NewResponseFromRequest(msg.req, sip.StatusOK, "OK", nil)))
@@ -620,7 +620,7 @@ func TestOutboundSignalingEventsAnswered(t *testing.T) {
 	respond(t, tr, sip.StatusRinging) // a repeat is not reported again
 	answerOutbound(t, h, tr, req.SipCallId)
 	call := activeCall(t, states, h, req.SipCallId)
-	go func() { _ = call.EndCall(context.Background(), nil) }()
+	go func() { _ = call.EndCall(context.Background(), EndCallOptions{}) }()
 	answerBYE(t, h, time.Second, req.SipCallId)
 
 	evs := waitEventTypes(t, states, []SignalingEventType{

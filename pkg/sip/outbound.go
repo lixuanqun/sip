@@ -377,13 +377,15 @@ func (c *outboundCall) closeWithTimeout(ctx context.Context) {
 	})
 }
 
-// EndCall implements CallInterface.
-func (c *outboundCall) EndCall(ctx context.Context, headers map[string]string) error {
+// EndCall implements CallInterface. opts.Code and opts.StatusText are ignored:
+// an outbound call is ended with CANCEL while ringing and with BYE once
+// established, so there is no final response for this side to choose.
+func (c *outboundCall) EndCall(ctx context.Context, opts EndCallOptions) error {
 	if !c.CloseWith(ctx, EndCall{
 		Status:  CallHangup,
 		Term:    stats.Success("rpc"),
 		Reason:  livekit.DisconnectReason_CLIENT_INITIATED,
-		Headers: headers,
+		Headers: opts.Headers,
 	}) {
 		return errors.New("call already ended")
 	}

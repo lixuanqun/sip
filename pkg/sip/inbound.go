@@ -1757,15 +1757,17 @@ func (c *inboundCall) closeWithTerm(ctx context.Context, t stats.Termination) {
 	})
 }
 
-func (c *inboundCall) EndCall(ctx context.Context, headers map[string]string) error {
+func (c *inboundCall) EndCall(ctx context.Context, opts EndCallOptions) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case c.endCall <- EndCall{
-		Status:  CallHangup,
-		Term:    stats.Success("rpc"),
-		Reason:  livekit.DisconnectReason_CLIENT_INITIATED,
-		Headers: headers,
+		Status:     CallHangup,
+		Term:       stats.Success("rpc"),
+		Reason:     livekit.DisconnectReason_CLIENT_INITIATED,
+		Headers:    opts.Headers,
+		Code:       opts.Code,
+		StatusText: opts.StatusText,
 	}:
 	}
 	return nil
@@ -1811,7 +1813,11 @@ func (c *inboundCall) close(ctx context.Context, end EndCall) {
 	}
 	if end.Code >= 300 { // Only pick up final errors
 		result.Code = end.Code
-		result.Status = sipStatusOr(end.Code, result.Status)
+		if end.StatusText != "" {
+			result.Status = end.StatusText
+		} else {
+			result.Status = sipStatusOr(end.Code, result.Status)
+		}
 	}
 	log := c.log().WithValues("status", result.Code, "result", string(end.Term.Result), "reason", end.Term.Reason)
 	defer func() {

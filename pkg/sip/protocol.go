@@ -66,12 +66,13 @@ func newResponse(req *sip.Request, code sip.StatusCode, reason string, body []by
 }
 
 type EndCall struct {
-	Report  error      // reported to LiveKit analytics
-	Status  CallStatus // TODO: legacy
-	Term    stats.Termination
-	Reason  livekit.DisconnectReason // disconnect reason for LiveKit participant
-	Headers map[string]string        // extra headers to send to SIP peer
-	Code    sip.StatusCode           // overrides the SIP status derived from Status
+	Report     error      // reported to LiveKit analytics
+	Status     CallStatus // TODO: legacy
+	Term       stats.Termination
+	Reason     livekit.DisconnectReason // disconnect reason for LiveKit participant
+	Headers    map[string]string        // extra headers to send to SIP peer
+	Code       sip.StatusCode           // overrides the SIP status derived from Status
+	StatusText string                   // overrides the reason phrase derived from Code
 }
 
 // See https://www.iana.org/assignments/sip-parameters#sip-parameters-7
